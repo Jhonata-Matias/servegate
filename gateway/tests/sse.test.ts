@@ -161,4 +161,24 @@ describe('SSE pass-through', () => {
     expect(doneLine).toBeDefined();
     expect(usageLine!.i).toBeLessThan(doneLine!.i);
   });
+
+  for (const [name, ending] of [['before [DONE]', 'data: [DONE]\n\n'], ['when [DONE] is missing', '']] as const) {
+    it(`adds a spec-shaped usage frame ${name}`, async () => {
+      const chunk = 'data: {"object":"chat.completion.chunk","system_fingerprint":"fp_test","choices":[]}\n\n';
+      vi.stubGlobal('fetch', vi.fn(async () => streamResponse([chunk, ending])));
+      const req = new Request('https://worker.test/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-gateway-key' },
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } }),
+      });
+
+      const res = await worker.fetch(req, makeEnv(), makeCtx());
+      const events = (await res.text()).split('\n\n').filter(Boolean);
+      const usage = JSON.parse(events[1]!.slice('data: '.length)) as Record<string, unknown>;
+
+      expect(usage).toMatchObject({ object: 'chat.completion.chunk', system_fingerprint: 'fp_test', choices: [] });
+      expect(usage.usage).toBeDefined();
+      expect(events.slice(2)).toEqual(ending ? ['data: [DONE]'] : []);
+    });
+  }
 });
