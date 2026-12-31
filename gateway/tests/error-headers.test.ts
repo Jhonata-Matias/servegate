@@ -1,17 +1,11 @@
 /**
- * Story 7.1.1 — Regression tests: every error response from /v1/generate must
- * emit `x-request-id`. Commit 07a6a2c added the header to success paths only,
- * causing VS Code Copilot BYOK to crash with `Cannot read properties of
- * undefined (reading 'headerRequestId')` on transient 502s from the Qwen POD.
- *
- * These tests lock the fix in place for the three canonical error codes:
- *   - 502 upstream_error (POD unreachable / 5xx)
- *   - 429 rate_limit_exceeded (token budget exhausted, gemma4:e4b path)
- *   - 401 invalid_api_key (auth failure early-return)
+ * Every response from the chat handler must emit `x-request-id`, because some
+ * OpenAI-compatible clients crash without it.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index.js';
+import { openaiStreamErrorFrame } from '../src/openai-error.js';
 import type { Env } from '../src/types.js';
 
 function makeKv(initial: Record<string, string> = {}): KVNamespace & { store: Map<string, string> } {
@@ -88,7 +82,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('Story 7.1.1 — error responses include x-request-id', () => {
+describe('error responses include x-request-id', () => {
   it('502 upstream_error (upstream 5xx) carries x-request-id', async () => {
     stubJsonUpstream({ error: 'upstream boom' }, 503);
     const res = await worker.fetch(
@@ -122,5 +116,86 @@ describe('Story 7.1.1 — error responses include x-request-id', () => {
 
     expect(res.status).toBe(401);
     expect(res.headers.get('x-request-id')).toMatch(REQUEST_ID_RE);
+  });
+});
+
+describe('x-request-id on the remaining response paths', () => {
+  const messages = [{ role: 'user', content: 'hi' }];
+  const paths = ['/v1/chat/completions', '/v1/generate'];
+
+  function post(path: string, body: string, headers: Record<string, string> = {}): Request {
+    return new Request(`https://worker.test${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-gateway-key', ...headers },
+      body,
+    });
+  }
+
+  const errorCases: Array<[string, number, string, Record<string, string>]> = [
+    ['invalid JSON', 400, 'not-json{', {}],
+    ['missing messages', 400, '{}', {}],
+    ['unknown model', 404, JSON.stringify({ model: 'gpt-4o', messages }), {}],
+    ['declared body too large', 413, '{}', { 'Content-Length': String(2 * 1024 * 1024 + 1) }],
+    ['actual body too large', 413, 'x'.repeat(2 * 1024 * 1024 + 1), {}],
+    ['wrong key', 401, JSON.stringify({ messages }), { 'X-API-Key': 'wrong' }],
+  ];
+
+  for (const path of paths) {
+    for (const [name, status, body, headers] of errorCases) {
+      it(`${path}: ${name} (${status})`, async () => {
+        const res = await worker.fetch(post(path, body, headers), makeEnv(), makeCtx());
+
+        expect(res.status).toBe(status);
+        expect(res.headers.get('x-request-id')).toMatch(REQUEST_ID_RE);
+      });
+    }
+
+    it(`${path}: upstream network failure (503)`, async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error('down'))));
+      const res = await worker.fetch(post(path, JSON.stringify({ messages })), makeEnv(), makeCtx());
+
+      expect(res.status).toBe(503);
+      expect(res.headers.get('x-request-id')).toMatch(REQUEST_ID_RE);
+    });
+
+    it(`${path}: unreadable upstream JSON (502)`, async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('not json')));
+      const res = await worker.fetch(post(path, JSON.stringify({ messages, stream: false })), makeEnv(), makeCtx());
+
+      expect(res.status).toBe(502);
+      expect(res.headers.get('x-request-id')).toMatch(REQUEST_ID_RE);
+    });
+
+    it(`${path}: JSON success uses the completion id`, async () => {
+      stubJsonUpstream({ object: 'chat.completion', model: 'gemma4:e4b', choices: [] });
+      const res = await worker.fetch(post(path, JSON.stringify({ messages, stream: false })), makeEnv(), makeCtx());
+      const body = (await res.json()) as { id: string };
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('x-request-id')).toBe(body.id);
+    });
+
+    it(`${path}: streaming success uses the completion id`, async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('data: {"choices":[]}\n\ndata: [DONE]\n\n')));
+      const res = await worker.fetch(post(path, JSON.stringify({ messages })), makeEnv(), makeCtx());
+      const requestId = res.headers.get('x-request-id');
+
+      expect(res.status).toBe(200);
+      expect(requestId).toMatch(REQUEST_ID_RE);
+      expect(await res.text()).toContain(`"id":"${requestId}"`);
+    });
+  }
+});
+
+describe('openaiStreamErrorFrame', () => {
+  it('adds the completion id when given one', () => {
+    const frame = openaiStreamErrorFrame('upstream_error', 'chatcmpl-abc');
+
+    expect(frame).toContain('"id":"chatcmpl-abc"');
+    expect(frame.endsWith('data: [DONE]\n\n')).toBe(true);
+  });
+
+  it('omits the id otherwise', () => {
+    expect(openaiStreamErrorFrame('upstream_error')).not.toContain('"id"');
   });
 });

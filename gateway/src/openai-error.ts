@@ -134,7 +134,7 @@ export function openaiErrorResponse(
  * Always followed by `data: [DONE]\n\n`.
  *
  * @param code - Error code
- * @param completionId - Optional chatcmpl-* id for client correlation (Story 7.1.1)
+ * @param completionId - Optional chatcmpl-* id, so clients can tie the error to its stream
  * @returns SSE-formatted string: `data: {error}\n\ndata: [DONE]\n\n`
  */
 export function openaiStreamErrorFrame(code: string, completionId?: string): string {
@@ -146,8 +146,6 @@ export function openaiStreamErrorFrame(code: string, completionId?: string): str
       code,
     },
   };
-  // Story 7.1.1: mirror the `id` field that envelopeStream injects into
-  // success chunks — VS Code Copilot BYOK correlates every frame by id.
   if (completionId) body.id = completionId;
   return `data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`;
 }

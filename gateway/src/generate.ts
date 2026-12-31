@@ -6,7 +6,7 @@ import {
   recordTokenUsage,
   TOKEN_DAILY_LIMIT,
 } from './rate-limit.js';
-import { forwardToTextEndpoint, TextUpstreamError, type UpstreamTarget } from './runpod-text.js';
+import { forwardToTextEndpoint, TextUpstreamError } from './runpod-text.js';
 import type { Env, GenerateMessage, GenerateRequest, GenerateResponse, TokenBudgetState } from './types.js';
 
 const DEFAULT_TEXT_MODEL = 'gemma4:e4b';
@@ -14,47 +14,8 @@ const DEFAULT_MAX_TOKENS = 512;
 const MAX_ALPHA_TOKENS = 2048;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
-// Story 7.1 — Supported models catalog. Extend this list AND `resolveModelEndpoint`
-// AND `openai-models.ts::MODEL_CATALOG` together (single source of truth intentionally
-// avoided to keep the /v1/models endpoint independently mockable in tests). The
-// `SUPPORTED_MODELS invariant` test in tests/model-routing.test.ts catches drift.
-const SUPPORTED_MODELS = ['gemma4:e4b', 'qwen3-coder:30b'] as const;
-
-/**
- * Story 7.1 — Resolves a model id to its upstream target (URL + auth flavor).
- *
- * - `gemma4:e4b` → RunPod Serverless (Bearer auth, built URL from endpoint id).
- * - `qwen3-coder:30b` → RunPod POD (anonymous, Ollama proxy URL as-is).
- *
- * Returns null when the model is known but its secret is unset (e.g.
- * qwen3-coder:30b during rollback where RUNPOD_CODER_POD_URL was deleted).
- * Caller converts null into a 404 `model_not_found` response.
- */
-export function resolveModelUpstream(model: string, env: Env): UpstreamTarget | null {
-  switch (model) {
-    case 'gemma4:e4b': {
-      const id = env.RUNPOD_TEXT_ENDPOINT_ID;
-      if (!id) return null;
-      return {
-        url: `https://api.runpod.ai/v2/${id}/openai/v1/chat/completions`,
-        requiresRunpodAuth: true,
-        apiFormat: 'openai',
-      };
-    }
-    case 'qwen3-coder:30b': {
-      const url = env.RUNPOD_CODER_POD_URL;
-      if (!url) return null;
-      // Story 7.1 patch — Ollama's OpenAI-compat layer drops `tool_calls[]` for
-      // Qwen3-Coder (returns the raw <tool_call> XML as content). Route to
-      // Ollama's native /api/chat and let forwardToTextEndpoint translate the
-      // response back to OpenAI shape. Secret can be either a base URL or a
-      // full /v1/chat/completions URL — forwarder strips the suffix if present.
-      return { url, requiresRunpodAuth: false, apiFormat: 'ollama' };
-    }
-    default:
-      return null;
-  }
-}
+// Keep in step with MODEL_CATALOG in openai-models.ts (what /v1/models lists).
+const SUPPORTED_MODELS: readonly string[] = [DEFAULT_TEXT_MODEL];
 
 type WaitUntilContext = Pick<ExecutionContext, 'waitUntil'>;
 
@@ -93,6 +54,7 @@ function envelopeStream(
       const reader = upstreamBody.getReader();
       let buffer = '';
       let emittedUsage = false;
+      let systemFingerprint: unknown;
 
       try {
         while (true) {
@@ -116,22 +78,19 @@ function envelopeStream(
             // Pass through [DONE] but ensure usage frame is emitted before it
             if (trimmed === 'data: [DONE]') {
               if (includeUsage && !emittedUsage) {
-                // Story 7.1.5 — Usage frame MUST use `object: "chat.completion.chunk"`
-                // (OpenAI streaming spec). Prior value `chat.completion` broke
-                // GitHubCopilotChat/0.58.0 parser: it dereferenced the frame as a
-                // full completion and crashed with `Cannot read properties of
-                // undefined (reading 'headerRequestId')`. gemma4:e4b path was
-                // unaffected because Ollama's own OpenAI-compat proxy emits a
-                // correctly-shaped usage frame upstream, which `emittedUsage` locks
-                // out before we ever synthesize this one.
+                // Every streamed frame must be a `chunk` object; some clients
+                // fail to parse a full `chat.completion` in the middle of a stream.
                 const usageFrame: any = {
                   id,
-                  object: 'chat.completion.chunk',
                   created,
+                  object: 'chat.completion.chunk',
                   model,
                   choices: [],
+                  ...(systemFingerprint !== undefined ? { system_fingerprint: systemFingerprint } : {}),
                 };
                 if (usageObj) usageFrame.usage = usageObj;
+                // The blank line ends the SSE event; without it this frame and
+                // [DONE] are read as one event.
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify(usageFrame)}\n\n`));
                 emittedUsage = true;
               }
@@ -147,6 +106,8 @@ function envelopeStream(
                 chunk.id = id;
                 chunk.created = created;
                 if (!chunk.model) chunk.model = model;
+                // Remembered so a usage frame we add ourselves matches the others
+                if (chunk.system_fingerprint !== undefined) systemFingerprint = chunk.system_fingerprint;
                 // If this frame contains a usage object, mark emittedUsage
                 if (chunk.usage) emittedUsage = true;
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n`));
@@ -166,16 +127,15 @@ function envelopeStream(
           controller.enqueue(encoder.encode(buffer));
         }
 
-        // If the stream ended without an explicit [DONE], ensure usage/done ordering.
-        // Story 7.1.5 — same spec-compliance fix as above: object must be
-        // `chat.completion.chunk`, not `chat.completion`.
+        // If the stream ended without an explicit [DONE], ensure usage/done ordering
         if (includeUsage && !emittedUsage) {
           const usageFrame: any = {
             id,
-            object: 'chat.completion.chunk',
             created,
+            object: 'chat.completion.chunk',
             model,
             choices: [],
+            ...(systemFingerprint !== undefined ? { system_fingerprint: systemFingerprint } : {}),
           };
           if (usageObj) usageFrame.usage = usageObj;
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(usageFrame)}\n\n`));
@@ -242,30 +202,17 @@ export async function handleGenerate(
   const body = validation.value;
   const model = body.model ?? DEFAULT_TEXT_MODEL;
   const approxTokens = estimateMaxPossibleTokens(rawBody, body.max_tokens ?? DEFAULT_MAX_TOKENS);
-
-  // Story 7.1 — Token daily budget only guards models with per-token upstream
-  // cost (gemma4:e4b on RunPod Serverless). qwen3-coder:30b runs on a
-  // flat-rate POD ($0.69/hr regardless of tokens), gated by owner-only API
-  // access, so it's protected by cron start/stop + idle shutdown (see
-  // pod-scheduler.ts) — NOT by per-token counters. Without this bypass, a
-  // single VS Code Copilot agentic loop (10-20 requests × 8K max_tokens
-  // estimate) burns 50k daily budget on the very first prompt.
-  const bypassTokenBudget = model === 'qwen3-coder:30b';
-  let tokenState = defaultTokenState();
-  if (!bypassTokenBudget) {
-    const check = await checkTokenBudget(env.RATE_LIMIT_KV, approxTokens);
-    tokenState = check.state;
-    if (!check.allowed) {
-      log({
-        timestamp: Date.now(),
-        event: 'generate_rate_limited',
-        ip,
-        status: 429,
-        elapsed_ms: Date.now() - start,
-        error_code: 'rate_limit_exceeded',
-      });
-      return generateError(429, 'rate_limit_exceeded', tokenState, model, env, completionId);
-    }
+  const { state: tokenState, allowed } = await checkTokenBudget(env.RATE_LIMIT_KV, approxTokens);
+  if (!allowed) {
+    log({
+      timestamp: Date.now(),
+      event: 'generate_rate_limited',
+      ip,
+      status: 429,
+      elapsed_ms: Date.now() - start,
+      error_code: 'rate_limit_exceeded',
+    });
+    return generateError(429, 'rate_limit_exceeded', tokenState, model, env, completionId);
   }
 
   log({
@@ -276,31 +223,9 @@ export async function handleGenerate(
     elapsed_ms: Date.now() - start,
   });
 
-  // Story 7.1: resolve model→upstream (URL + auth flavor). If unresolvable
-  // (secret missing during a partial rollback, or transitional deploy), return
-  // model_not_found instead of a 502 upstream error — the model IS defined
-  // in SUPPORTED_MODELS but its infra isn't provisioned, which is a
-  // client-visible config problem.
-  const upstreamTarget = resolveModelUpstream(model, env);
-  if (!upstreamTarget) {
-    return generateError(404, 'model_not_found', tokenState, model, env, completionId);
-  }
-
-  // Story 7.1: track last-request timestamp for POD idle-shutdown scheduler.
-  // Only meaningful for POD-backed models — Serverless has its own idleTimeout.
-  if (model === 'qwen3-coder:30b') {
-    // Fire-and-forget — do not block the request path.
-    const kvWrite = env.RATE_LIMIT_KV.put('coder:last_request_ms', String(Date.now()));
-    if (ctx) {
-      ctx.waitUntil(kvWrite);
-    } else {
-      kvWrite.catch(() => {});
-    }
-  }
-
   let upstream: Response;
   try {
-    upstream = await forwardToTextEndpoint(body, env, upstreamTarget, request.signal);
+    upstream = await forwardToTextEndpoint(body, env, request.signal);
   } catch (err) {
     return handleGenerateUpstreamError(err, ip, start, tokenState, model, env, completionId);
   }
@@ -309,9 +234,7 @@ export async function handleGenerate(
     if (!upstream.body) {
       return generateError(502, 'upstream_error', tokenState, model, env, completionId);
     }
-    if (!bypassTokenBudget) {
-      recordAsync(ctx, env, approxTokens);
-    }
+    recordAsync(ctx, env, approxTokens);
 
     // Story 1.1 FR-3: wrap upstream stream with envelope normalization
     const includeUsage = !!(body.stream_options && (body.stream_options as Record<string, unknown>).include_usage);
@@ -324,10 +247,8 @@ export async function handleGenerate(
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
-        // Story 7.1 — VS Code Copilot BYOK client reads `x-request-id` from every
-        // response and crashes with `Cannot read properties of undefined (reading
-        // 'headerRequestId')` when missing. Reuse the completion id (chatcmpl-*)
-        // as the request id — makes gateway logs correlate with client-side traces.
+        // Some OpenAI-compatible clients crash when this header is missing, so
+        // every response from this handler carries it, errors included.
         'x-request-id': completionId,
         ...tokenHeaders(tokenState, model),
         ...corsHeaders(env),
@@ -347,9 +268,7 @@ export async function handleGenerate(
   payload.created = created;
 
   const actualTokens = payload.usage?.total_tokens ?? approxTokens;
-  if (!bypassTokenBudget) {
-    recordAsync(ctx, env, actualTokens);
-  }
+  recordAsync(ctx, env, actualTokens);
 
   log({
     timestamp: Date.now(),
@@ -360,7 +279,6 @@ export async function handleGenerate(
   });
 
   return json(200, payload, {
-    // Story 7.1 — See streaming path above for the `x-request-id` rationale.
     'x-request-id': completionId,
     ...tokenHeaders(tokenState, model),
     ...corsHeaders(env),
@@ -423,25 +341,26 @@ function normalizeGenerateRequest(value: unknown): { value: GenerateRequest } | 
     if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool') {
       return { error: 'invalid_request' };
     }
-    // Story 7.1.7 — Copilot Chat sends role:"tool" messages carrying tool
-    // execution results (with `tool_call_id`) and role:"assistant" messages
-    // that requested the tool (with `tool_calls` + often empty content).
-    // Prior validation rejected both with 400 invalid_request, breaking agent
-    // mode on any turn beyond the first. Allow empty content when the message
-    // has tool_calls (assistant) or tool_call_id (tool result).
-    const rawContent = message.content;
-    const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
-    const isToolResult = role === 'tool' && typeof message.tool_call_id === 'string';
-    if (typeof rawContent !== 'string') {
+    // Agent clients replay tool calls and their results on every later turn.
+    // Those messages may legitimately have empty content.
+    const toolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+      ? message.tool_calls
+      : undefined;
+    const toolCallId = role === 'tool' && typeof message.tool_call_id === 'string'
+      ? message.tool_call_id
+      : undefined;
+    if (typeof message.content !== 'string') {
       return { error: 'invalid_request' };
     }
-    if (rawContent.length === 0 && !hasToolCalls && !isToolResult) {
+    if (message.content.length === 0 && toolCalls === undefined && toolCallId === undefined) {
       return { error: 'invalid_request' };
     }
-    const normalized: GenerateMessage = { role, content: rawContent };
-    if (hasToolCalls) normalized.tool_calls = message.tool_calls as unknown[];
-    if (isToolResult) normalized.tool_call_id = message.tool_call_id as string;
-    normalizedMessages.push(normalized);
+    normalizedMessages.push({
+      role,
+      content: message.content,
+      ...(toolCalls !== undefined ? { tool_calls: toolCalls } : {}),
+      ...(toolCallId !== undefined ? { tool_call_id: toolCallId } : {}),
+    });
   }
 
   // Story 1.2 FR-5: max_completion_tokens takes precedence over max_tokens
@@ -463,12 +382,12 @@ function normalizeGenerateRequest(value: unknown): { value: GenerateRequest } | 
     return { error: 'invalid_request' };
   }
 
-  // Story 1.2 FR-5 + Story 7.1: validate model against catalog (multi-model support).
+  // Story 1.2 FR-5: validate model against catalog
   const model = typeof value.model === 'string' && value.model.length > 0
     ? value.model
     : DEFAULT_TEXT_MODEL;
 
-  if (!(SUPPORTED_MODELS as readonly string[]).includes(model)) {
+  if (!SUPPORTED_MODELS.includes(model)) {
     return { error: 'model_not_found' };
   }
 
@@ -481,9 +400,7 @@ function normalizeGenerateRequest(value: unknown): { value: GenerateRequest } | 
   // Story 1.2 FR-5: stop — pass through if present and valid
   const stop = normalizeStop(value);
 
-  // Story 7.1 — Pass through tools + tool_choice untouched for the Ollama-native
-  // route. Gateway doesn't validate the schema; Ollama's chat template renders
-  // them as XML for Qwen and returns structured tool_calls.
+  // Forwarded untouched; validating the tool schema is the upstream's job.
   const tools = Array.isArray(value.tools) && value.tools.length > 0 ? value.tools : undefined;
   const toolChoice = value.tool_choice;
 
@@ -548,7 +465,7 @@ function handleGenerateUpstreamError(
   tokenState: TokenBudgetState,
   model: string,
   env: Env,
-  completionId?: string,
+  completionId: string,
 ): Response {
   let status = 503;
   let error = 'upstream_unavailable';
@@ -613,15 +530,11 @@ function generateError(
   tokenState: TokenBudgetState,
   model: string,
   env: Env,
-  completionId?: string,
+  completionId: string,
 ): Response {
   // Story 1.2 FR-6: use OpenAI error envelope
-  // Story 7.1.1: emit x-request-id on error paths too — VS Code Copilot BYOK
-  // crashes with `Cannot read properties of undefined (reading 'headerRequestId')`
-  // when the header is missing. Commit 07a6a2c added it to success paths only;
-  // this closes the regression on 400/401/404/413/429/502/503.
   return openaiErrorResponse(error, {
-    ...(completionId ? { 'x-request-id': completionId } : {}),
+    'x-request-id': completionId,
     ...tokenHeaders(tokenState, model),
     ...corsHeaders(env),
   });
@@ -632,7 +545,7 @@ function withGenerateHeaders(
   tokenState: TokenBudgetState,
   model: string,
   env: Env,
-  completionId?: string,
+  completionId: string,
 ): Response {
   // Story 1.2 FR-6: auth errors from validateAuth use old format — wrap in OpenAI envelope
   const headers = new Headers();
@@ -642,9 +555,7 @@ function withGenerateHeaders(
   for (const [key, value] of Object.entries(corsHeaders(env))) {
     headers.set(key, value);
   }
-  // Story 7.1.1: same rationale as generateError — client BYOK reads
-  // x-request-id on every response. Auth early-return was missing it too.
-  if (completionId) headers.set('x-request-id', completionId);
+  headers.set('x-request-id', completionId);
   // Map old auth error to OpenAI envelope
   const body: OpenAIErrorBody = {
     error: {
@@ -698,5 +609,4 @@ export const generateInternals = {
   SUPPORTED_MODELS,
   estimateMaxPossibleTokens,
   normalizeGenerateRequest,
-  resolveModelUpstream,
 };
